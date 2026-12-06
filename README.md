@@ -10,7 +10,7 @@ Claude Code plugin for working through the [Luuna](https://github.com/luuna-ai/l
   Runs show their ticket's title. `/luuna status` prints the same as text.
 - **Status line:** in a Luuna checkout, a row under the prompt: `luuna <build> · N running · N queued · N need you`, plus `baseline here` while one runs in this checkout.
 - **Baseline guard:** while a Luuna baseline runs in this checkout, anything that would change the checkout is refused, because any change fails the baseline. That covers edits, git moves, file writes from the shell, dependency installs and runtime restarts. Shell commands are judged segment by segment, by the folder each one runs in (`cd`, `pushd` and `git -C` are followed). Quoted text never counts, and Claude Code's own worktrees under `.claude/worktrees` stay writable. If the runtime stops answering mid-baseline, the guard holds.
-- **Steward notifications:** Luuna brings you only the decisions, batched, as native notifications:
+- **Decision notifications:** the plugin brings you only the decisions, batched, as native notifications:
   - what newly needs you, and the pull requests opened;
   - by default as a digest at 09:00 and 16:00, never in quiet hours (21:00 to 08:00);
   - things that were already waiting when you installed it are not announced.
