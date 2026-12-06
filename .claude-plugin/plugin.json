@@ -1,10 +1,35 @@
 {
   "name": "luuna",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Drive the Luuna runtime from Claude Code: a live pane of what needs you, what runs and recent PRs; a status line; a guard that keeps a running baseline's checkout untouched; a runtime status tool; and the Luuna workflow skill",
   "types": "./types/index.d.ts",
   "author": {
     "name": "brodynelly"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "userConfig": {
+    "notify": {
+      "type": "string",
+      "title": "Notifications",
+      "description": "How Luuna tells you what needs you: digest (at the digest times), now (as it happens), off",
+      "default": "digest",
+      "options": [
+        "digest",
+        "now",
+        "off"
+      ]
+    },
+    "digestTimes": {
+      "type": "string",
+      "title": "Digest times",
+      "description": "Comma-separated local times for the digest, HH:MM",
+      "default": "09:00,16:00"
+    },
+    "quietHours": {
+      "type": "string",
+      "title": "Quiet hours",
+      "description": "Local time range with no notifications, HH:MM-HH:MM, or none",
+      "default": "21:00-08:00"
+    }
+  }
 }

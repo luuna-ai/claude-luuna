@@ -249,6 +249,7 @@ function refresh($: Engine, dir: string, force = false): Promise<LuunaSnapshot> 
       failures = next.isHealthy || !next.isInstalled ? 0 : failures + 1
       skipUntil = failures ? Date.now() + Math.min(MAX_BACKOFF_MS, POLL_MS * 2 ** failures) : 0
       await update($, snapshot, () => next)
+      await steward($, next).catch(() => undefined)
       return next
     } finally {
       inflight = undefined
@@ -271,7 +272,8 @@ function startPolling($: Engine, dir: string): void {
     read($, snapshot)
       .then(s => {
         // Outside Luuna projects, only look again now and then, in case one is registered.
-        if (anySessionInProject(s) || tick % (MAP_MS / POLL_MS) === 0) return refresh($, dir)
+        if (anySessionInProject(s) || tick % (MAP_MS / POLL_MS) === 0)
+          return refresh($, dir)
         return undefined
       })
       .catch(() => undefined)
@@ -361,6 +363,133 @@ function statusLine(s: LuunaSnapshot, dir: string): string | undefined {
   return parts.join(' · ')
 }
 
+
+// ----------------------------------------------------------------- steward --
+// Brings the person only the decisions, batched: what newly needs them and
+// the pull requests opened, as a native notification. Never interrupts in
+// quiet hours; a digest mode sends at set times only.
+
+type Notify = 'digest' | 'now' | 'off'
+let notifyMode: Notify = 'digest'
+let digestTimes: number[] = [9 * 60, 16 * 60]
+let quiet: [number, number] | undefined = [21 * 60, 8 * 60]
+
+function minutes(text: string): number | undefined {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(text.trim())
+  return m ? Number(m[1]) * 60 + Number(m[2]) : undefined
+}
+
+function readOptions(options: Record<string, unknown>): void {
+  const mode = str(options.notify)
+  notifyMode = mode === 'now' || mode === 'off' ? mode : 'digest'
+  const times = str(options.digestTimes)
+    .split(',')
+    .map(minutes)
+    .filter((t): t is number => t !== undefined)
+  if (times.length) digestTimes = times.sort((a, b) => a - b)
+  const range = str(options.quietHours)
+  if (range === '' || range === 'none') quiet = undefined
+  else {
+    const [from, to] = range.split('-').map(t => minutes(t ?? ''))
+    if (from !== undefined && to !== undefined) quiet = [from, to]
+  }
+}
+
+function nowMinutes(at: Date): number {
+  return at.getHours() * 60 + at.getMinutes()
+}
+
+function isQuiet(at: Date): boolean {
+  if (!quiet) return false
+  const [from, to] = quiet
+  const t = nowMinutes(at)
+  return from <= to ? t >= from && t < to : t >= from || t < to
+}
+
+/** The most recent digest moment at or before `at`, in epoch ms. */
+function lastDigestMoment(at: Date): number {
+  const t = nowMinutes(at)
+  const today = new Date(at)
+  today.setHours(0, 0, 0, 0)
+  const earlier = digestTimes.filter(d => d <= t)
+  if (earlier.length) return today.getTime() + (earlier[earlier.length - 1] ?? 0) * 60_000
+  return today.getTime() - 86_400_000 + (digestTimes[digestTimes.length - 1] ?? 0) * 60_000
+}
+
+type Ledger = { seen: Record<string, number>; lastDigest: number; seeded: boolean }
+
+function itemsOf(s: LuunaSnapshot): { key: string; line: string; pr: boolean }[] {
+  const g = grouped(s)
+  const needs = g['needs-you'].map(r => ({
+    key: `${r.id}:${r.state}`,
+    line: `${r.state.replace('_', ' ')}: ${r.title} (${r.project})`,
+    pr: false,
+  }))
+  const prs = s.runs
+    .filter(r => r.pr)
+    .map(r => ({ key: `${r.id}:pr`, line: `PR opened: ${r.title} — ${r.pr}`, pr: true }))
+  return [...needs, ...prs]
+}
+
+async function steward($: Engine, s: LuunaSnapshot): Promise<void> {
+  if (notifyMode === 'off' || !s.isHealthy) return
+  const stored = (await $.store.get('ledger')) as Ledger | undefined
+  const ledger: Ledger = stored && typeof stored === 'object' && stored.seen ? stored : { seen: {}, lastDigest: 0, seeded: false }
+  const now = new Date()
+  const items = itemsOf(s)
+  // The first read ever only learns what is already there: no flood of old news.
+  if (!ledger.seeded) {
+    for (const item of items) ledger.seen[item.key] = now.getTime()
+    await $.store.set('ledger', { seen: ledger.seen, lastDigest: now.getTime(), seeded: true })
+    return
+  }
+  const fresh = items.filter(item => !ledger.seen[item.key])
+  if (isQuiet(now)) return
+  let send: string[] = []
+  if (notifyMode === 'now') send = fresh.map(i => i.line)
+  else {
+    const moment = lastDigestMoment(now)
+    if (moment > ledger.lastDigest) {
+      const waiting = grouped(s)['needs-you'].length
+      send = [
+        `${waiting} need${waiting === 1 ? 's' : ''} you${fresh.length ? `, ${fresh.filter(i => !i.pr).length} new` : ''}.`,
+        ...fresh.map(i => i.line),
+      ]
+      if (!fresh.length && !waiting) send = []
+      ledger.lastDigest = now.getTime()
+    }
+  }
+  for (const item of fresh) if (notifyMode === 'now' || send.length) ledger.seen[item.key] = now.getTime()
+  // Forget what is a week old.
+  for (const [key, at] of Object.entries(ledger.seen)) if (now.getTime() - at > 7 * 86_400_000) delete ledger.seen[key]
+  await $.store.set('ledger', ledger)
+  if (!send.length) return
+  const body = send.length > 6 ? [...send.slice(0, 6), `…and ${send.length - 6} more: /luuna status`] : send
+  await $.ui.notify(body.join('\n'), { title: 'Luuna', key: 'luuna-steward' }).catch(() => undefined)
+}
+
+/** One screen: what happened today, what runs, what waits on the person. */
+function today(s: LuunaSnapshot, dir: string): string {
+  const start = new Date()
+  start.setHours(0, 0, 0, 0)
+  const todays = s.runs.filter(r => Date.parse(r.updatedAt) >= start.getTime())
+  const prs = todays.filter(r => r.pr)
+  const finished = todays.filter(r => r.group === 'done' && !r.pr)
+  const g = grouped(s)
+  const lines = [
+    `Luuna today (${new Date().toDateString()}):`,
+    `Pull requests opened (${prs.length}):`,
+    ...prs.map(r => `- ${r.title} [${r.project}] — ${r.pr}`),
+    `Finished without a pull request (${finished.length}):`,
+    ...finished.slice(0, 10).map(r => `- ${r.state} ${r.kind}: ${r.title} [${r.project}]`),
+    `Running (${g.running.length}), queued (${g.queued.length}).`,
+    `Waiting on you (${g['needs-you'].length}):`,
+    ...g['needs-you'].map(r => `- ${r.state}: ${r.title} [${r.project}]${NEXT_STEP[r.state] ? ` → ${NEXT_STEP[r.state]}` : ''}`),
+  ]
+  if (!s.isHealthy) lines.push(describe(s, dir).split('\n')[0] ?? '')
+  return lines.join('\n')
+}
+
 // ------------------------------------------------------------------ guard --
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
@@ -423,14 +552,15 @@ function isWorktree(path: string, s: LuunaSnapshot): boolean {
 
 // ------------------------------------------------------------------ hooks --
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
+  readOptions(options)
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     const dir = await $.session.cwd()
     sessionDirs.add(dir)
     await $.command.register({
       name: 'luuna',
-      description: 'Open the Luuna runtime pane; /luuna status prints what is running and what needs you',
+      description: 'Open the Luuna runtime pane; /luuna status prints what runs and what needs you; /luuna today is the day in one screen',
     })
     await $.tool.register({
       name: 'status',
@@ -446,7 +576,9 @@ export const register: Register = on => {
     }
     // In the background: a slow or missing runtime must never hold up the session.
     refresh($, dir, true)
-      .then(s => (s.isHealthy && checkoutsOf(dir, s).length ? $.ui.open({ id: PANE, title: 'Luuna' }) : undefined))
+      .then(async s => {
+        if (s.isHealthy && checkoutsOf(dir, s).length) await $.ui.open({ id: PANE, title: 'Luuna' })
+      })
       .catch(() => undefined)
     return started
   }).catch(($, e, next) => next(e))
@@ -457,6 +589,7 @@ export const register: Register = on => {
     const s = await refresh($, dir, true)
     const arg = e.args.trim()
     if (arg === 'status' || arg === 'refresh') return { text: describe(s, dir) }
+    if (arg === 'today') return { text: today(s, dir) }
     await $.ui.open({ id: PANE, title: 'Luuna' })
     return { text: 'Luuna pane opened. /luuna status prints the same as text.' }
   }).catch(() => ({ text: 'luuna: could not read the runtime; try `lu health`.' }))

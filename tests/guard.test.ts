@@ -67,6 +67,18 @@ function engine(on: any, fake: Fake, cwd = `${ROOT}/src`) {
   on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
   on('tool.call', () => ({ result: {} }))
   on('clock.every', () => ({ value: { cancel: () => undefined } }))
+  const store: Record<string, unknown> = {}
+  on('store.get', (_: unknown, e: { key: string }) => ({ value: store[e.key] }))
+  on('store.set', (_: unknown, e: { key: string; value: unknown }) => {
+    store[e.key] = e.value
+    return { value: undefined }
+  })
+  const sent: string[] = []
+  on('ui.notify', (_: unknown, e: { text: string }) => {
+    sent.push(e.text)
+    return { value: { isSent: true, channel: 'test' } }
+  })
+  return sent
 }
 
 async function start($: any, cwd = `${ROOT}/src`) {
@@ -200,4 +212,42 @@ test('a superseded plan of the same ticket does not ask for you again', async ($
 
   expect(text).toContain('Needs you (1)')
   expect(text).toContain('Recently finished (1)')
+})
+
+test('the steward stays quiet about what was already there, then tells of what is new', { options: { notify: 'now', quietHours: 'none' } }, async ($, on) => {
+  const fake: Fake = { health: 'ok', runs: [PLAN_READY] }
+  const sent = engine(on, fake)
+  await start($)
+  await status($)
+  await $.command.run({ command: 'luuna', args: 'status' })
+  expect(sent.length).toBe(0)
+
+  fake.runs = [{ ...REVIEWED, state: 'failed', updated_at: new Date().toISOString() }, PLAN_READY]
+  await status($)
+  expect(sent.length).toBe(1)
+  expect(sent[0]).toContain('failed: Copy any screen')
+  expect(sent[0]).not.toContain('Fix the status line')
+
+  await status($)
+  expect(sent.length).toBe(1)
+})
+
+test('quiet hours hold every notification', { options: { notify: 'now', quietHours: '00:00-23:59' } }, async ($, on) => {
+  const fake: Fake = { health: 'ok', runs: [] }
+  const sent = engine(on, fake)
+  await start($)
+  await status($)
+  fake.runs = [PLAN_READY]
+  await status($)
+  expect(sent.length).toBe(0)
+})
+
+test('/luuna today puts the day on one screen', async ($, on) => {
+  engine(on, { health: 'ok', runs: [{ ...PLAN_READY, updated_at: new Date().toISOString() }] })
+  await start($)
+  const out = await $.command.run({ command: 'luuna', args: 'today' })
+
+  expect(String(out.text)).toContain('Luuna today')
+  expect(String(out.text)).toContain('Waiting on you (1)')
+  expect(String(out.text)).toContain('Fix the status line')
 })
