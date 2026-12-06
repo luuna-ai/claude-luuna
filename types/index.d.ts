@@ -13,6 +13,8 @@ export type LuunaRun = {
   title: string
   /** The pull request a workflow opened, once the runtime reports it. */
   pr: string
+  /** The ticket a workflow or scouting belongs to; '' for none. */
+  ticket: string
   /** For a baseline, the repository it checks. */
   repository: string
   updatedAt: string

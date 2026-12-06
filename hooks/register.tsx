@@ -54,7 +54,7 @@ const EMPTY: LuunaSnapshot = {
 
 // Bump the tag when LuunaSnapshot's fields change: a reload keeps old values.
 const snapshot = atom({ plugin: 'luuna', key: 'snapshot' } as const, EMPTY, {
-  shape: 'snapshot-2',
+  shape: 'snapshot-3',
 })
 
 // ------------------------------------------------- module state (per load) --
@@ -156,6 +156,7 @@ function toRun(raw: Record<string, unknown>, now: number): LuunaRun | undefined 
     group,
     title,
     pr: prs[id]?.url ?? '',
+    ticket,
     repository: str(meta.repository_id),
     updatedAt,
   }
@@ -297,9 +298,17 @@ const NEXT_STEP: Record<string, string> = {
 
 function grouped(s: LuunaSnapshot): Record<LuunaGroup, LuunaRun[]> {
   const out: Record<LuunaGroup, LuunaRun[]> = { 'needs-you': [], running: [], queued: [], done: [] }
+  // Runs are newest first: only a ticket's newest run can ask for a person; an
+  // older one was superseded by a later plan or run of the same ticket.
+  const newest = new Set<string>()
   for (const r of s.runs) {
+    let group = r.group
     // A reviewed workflow that already opened its pull request waits on nobody.
-    const group = r.group === 'needs-you' && r.state === 'reviewed' && r.pr ? 'done' : r.group
+    if (group === 'needs-you' && r.state === 'reviewed' && r.pr) group = 'done'
+    if (r.ticket && r.kind === 'workflow') {
+      if (newest.has(r.ticket) && (group === 'needs-you' || group === 'queued')) group = 'done'
+      newest.add(r.ticket)
+    }
     out[group].push(r)
   }
   out.done = out.done.slice(0, DONE_KEPT)

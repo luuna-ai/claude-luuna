@@ -1,6 +1,6 @@
 {
   "name": "luuna",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Drive the Luuna runtime from Claude Code: a live pane of what needs you, what runs and recent PRs; a status line; a guard that keeps a running baseline's checkout untouched; a runtime status tool; and the Luuna workflow skill",
   "types": "./types/index.d.ts",
   "author": {

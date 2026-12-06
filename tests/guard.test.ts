@@ -191,3 +191,13 @@ test('the pane draws on every surface', async ($, on) => {
     await ui.unmount()
   }
 })
+
+test('a superseded plan of the same ticket does not ask for you again', async ($, on) => {
+  const older = { ...PLAN_READY, id: 'workflow-aaaaaaaa-0000-4000-8000-000000000000', updated_at: '2026-12-06T15:00:00Z' }
+  engine(on, { health: 'ok', runs: [PLAN_READY, older] })
+  await start($)
+  const text = await status($)
+
+  expect(text).toContain('Needs you (1)')
+  expect(text).toContain('Recently finished (1)')
+})
