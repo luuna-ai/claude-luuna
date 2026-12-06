@@ -2,14 +2,18 @@
 
 Claude Code plugin for working through the [Luuna](https://github.com/luuna-ai/luuna) runtime (`lu`).
 
-- **Live pane** (`/luuna`): runtime health and build, the registered project this folder belongs to, active runs (scouting, baselines, hands-off workflows) and recent ones. It refreshes every 15 seconds; `/luuna refresh` also prints a summary.
-- **Status line**: `luuna <build> · N active`, with a note when a baseline runs in this checkout.
-- **Baseline guard**: while a Luuna baseline runs in the current checkout, edits and git moves (commit, switch, reset, stash, pull, rebuilds) are refused, because any change fails the baseline ("checkout changed during the baseline").
-- **Runtime context**: in a registered Luuna project, the model's system prompt carries the runtime's current state.
-- **`mcp__luuna__status` tool**: the model reads the same state on demand.
-- **`luuna-runtime` skill**: the workflow (adopt → baseline → scout → policy approval → hands-off → PR), how to read the runtime's refusals, and the dogfood rule.
+- **Live pane** (`/luuna`): runtime health and build, the project this folder belongs to, and runs grouped by what they ask of you:
+  - **Needs you:** plans to approve, failed, stopped or paused runs, and reviewed work not yet published, each with its next step;
+  - **Running** and **Queued;**
+  - **Recently finished**, with pull-request links.
 
-Needs `lu` on `PATH` and a running Luuna runtime (`just lu-start`). Without them the plugin stays quiet.
+  Runs show their ticket's title. `/luuna status` prints the same as text.
+- **Status line:** in a Luuna checkout, a row under the prompt: `luuna <build> · N running · N queued · N need you`, plus `baseline here` while one runs in this checkout.
+- **Baseline guard:** while a Luuna baseline runs in this checkout, anything that would change the checkout is refused, because any change fails the baseline. That covers edits, git moves, file writes from the shell, dependency installs and runtime restarts. Shell commands are judged segment by segment, by the folder each one runs in (`cd`, `pushd` and `git -C` are followed). Quoted text never counts, and Claude Code's own worktrees under `.claude/worktrees` stay writable. If the runtime stops answering mid-baseline, the guard holds.
+- **`mcp__luuna__status` tool:** the model reads the same grouped state on demand.
+- **`luuna-runtime` skill:** the workflow (adopt → baseline → scout → policy approval → hands-off → pull request), how to read the runtime's refusals, and the dogfood rule.
+
+It never holds up a session's start, reads at most once at a time and backs off while the runtime is down. Outside Luuna checkouts it stays silent and only rechecks every five minutes. It needs `lu` on `PATH` and a running runtime (`lu health` starts one through the launcher); without them it stays quiet.
 
 ## Install
 

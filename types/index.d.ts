@@ -1,31 +1,41 @@
-/** One runtime run as the luuna mod keeps it. */
+/** Where a run stands, from the person's side. */
+export type LuunaGroup = 'running' | 'queued' | 'needs-you' | 'done'
+
+/** One runtime run as the luuna plugin keeps it. */
 export type LuunaRun = {
   id: string
   short: string
   project: string
   kind: string
   state: string
-  label: string
+  group: LuunaGroup
+  /** The ticket's title when the run belongs to a ticket, else a short label. */
+  title: string
+  /** The pull request a workflow opened, once the runtime reports it. */
+  pr: string
+  /** For a baseline, the repository it checks. */
+  repository: string
   updatedAt: string
 }
 
-/** What the mod last read from the Luuna runtime. */
+/** One registered checkout of a project. */
+export type LuunaCheckout = { project: string; repository: string; path: string }
+
+/** What the plugin last read from the Luuna runtime, the same for every session. */
 export type LuunaSnapshot = {
-  /** Whether `lu` answered at all. */
+  /** Whether `lu` could be started at all. */
   isInstalled: boolean
-  /** The runtime's health line, or why it could not be read. */
-  health: string
   isHealthy: boolean
+  /** Why the runtime could not be read, when it could not. */
+  problem: string
   build: string
-  /** Projects whose registered checkout holds the session's folder. */
-  projects: string[]
-  /** Absolute checkout paths of every registered repository, by project. */
-  checkouts: Record<string, string[]>
-  active: LuunaRun[]
-  recent: LuunaRun[]
-  /** Active baseline runs whose checkout holds the session's folder. */
-  baselinesHere: string[]
-  readAt: string
+  /** Every registered checkout; empty until first read. */
+  checkouts: LuunaCheckout[]
+  runs: LuunaRun[]
+  /** Active baselines, kept through a failed read so the guard never lifts by accident. */
+  baselines: LuunaRun[]
+  /** When the snapshot was read, in milliseconds since the epoch; 0 before the first read. */
+  readAt: number
 }
 
 declare module 'claude-code' {

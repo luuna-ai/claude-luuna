@@ -1,309 +1,558 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { LuunaRun, LuunaSnapshot } from '../types'
+import type { LuunaCheckout, LuunaGroup, LuunaRun, LuunaSnapshot } from '../types'
 
 type Engine = EngineInterface
 
+// ---------------------------------------------------------------- settings --
+
 const PANE = 'luuna-runs'
-const ACTIVE = new Set([
-  'queued',
-  'running',
-  'approved',
-  'implementing',
-  'validating',
-  'reviewing',
-  'exploring',
-  'repairing',
-  'publishing',
-])
+/** Poll period while this session sits in a registered Luuna checkout. */
 const POLL_MS = 15_000
+/** How often projects, checkouts and ticket titles are re-read. */
 const MAP_MS = 300_000
+/** Before the guard judges, a snapshot older than this is read again. */
+const GUARD_FRESH_MS = 5_000
+/** Each failed read doubles the wait before the next, up to this. */
+const MAX_BACKOFF_MS = 120_000
+/** How many finished runs the pane and the status tool keep. */
+const DONE_KEPT = 8
+
+// The runtime's RunState (crates/luuna-domain), by what it asks of a person.
+const GROUP: Record<string, LuunaGroup> = {
+  queued: 'running',
+  running: 'running',
+  exploring: 'running',
+  implementing: 'running',
+  validating: 'running',
+  reviewing: 'running',
+  discovered: 'running',
+  approved: 'queued',
+  plan_ready: 'needs-you',
+  testing_blocked: 'needs-you',
+  paused: 'needs-you',
+  reviewed: 'needs-you',
+  failed: 'needs-you',
+  interrupted: 'needs-you',
+  completed: 'done',
+  cancelled: 'done',
+}
+/** A failed or interrupted run stops asking for a person after a day. */
+const NEEDS_YOU_FOR_MS = 86_400_000
 
 const EMPTY: LuunaSnapshot = {
-  isInstalled: false,
-  health: 'not read yet',
+  isInstalled: true,
   isHealthy: false,
+  problem: 'not read yet',
   build: '',
-  projects: [],
-  checkouts: {},
-  active: [],
-  recent: [],
-  baselinesHere: [],
-  readAt: '',
+  checkouts: [],
+  runs: [],
+  baselines: [],
+  readAt: 0,
 }
 
 // Bump the tag when LuunaSnapshot's fields change: a reload keeps old values.
 const snapshot = atom({ plugin: 'luuna', key: 'snapshot' } as const, EMPTY, {
-  shape: 'snapshot-1',
+  shape: 'snapshot-2',
 })
 
-let cwd = ''
-let lastMapAt = 0
-let lastStatus: string | undefined
+// ------------------------------------------------- module state (per load) --
+
+let timer: { cancel: () => void } | undefined
+let inflight: Promise<LuunaSnapshot> | undefined
+let failures = 0
+let skipUntil = 0
+let mapReadAt = 0
+let titles: Record<string, string> = {}
+/** Pull requests seen per run id; '' while a workflow has none yet. */
+const prs: Record<string, { url: string; at: number }> = {}
+/** Session folders this load has seen, so polling knows whether it matters. */
+const sessionDirs = new Set<string>()
+
+// ------------------------------------------------------------------ helpers --
 
 async function lu(
   $: Engine,
   args: string[],
-  timeoutMs = 20_000,
-): Promise<{ ok: boolean; out: string }> {
+  cwd: string,
+  timeoutMs = 15_000,
+): Promise<{ ok: boolean; out: string; missing: boolean }> {
   try {
     const ran = await $.process.run(['lu', ...args], { cwd, timeoutMs })
-    return { ok: ran.exitCode === 0, out: ran.stdout || ran.stderr }
+    return { ok: ran.exitCode === 0, out: ran.stdout || ran.stderr, missing: false }
   } catch (error) {
-    return { ok: false, out: String(error) }
+    const text = String(error)
+    // run() rejects when the command cannot start, or is still running at the timeout.
+    return { ok: false, out: text, missing: !/time|still running|killed/i.test(text) }
   }
 }
 
-function parse<T>(text: string): T | undefined {
+function json(text: string): unknown {
   try {
-    return JSON.parse(text) as T
+    return JSON.parse(text)
   } catch {
     return undefined
   }
 }
 
-function isInside(folder: string, root: string): boolean {
-  return folder === root || folder.startsWith(root.endsWith('/') ? root : `${root}/`)
+function list(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value) ? value.filter(v => v !== null && typeof v === 'object') : []
 }
 
-type RawRun = {
-  id: string
-  project_id: string
-  state: string
-  updated_at?: string
-  created_at?: string
-  metadata?: Record<string, unknown>
+function str(value: unknown): string {
+  return typeof value === 'string' ? value : ''
 }
 
-function toRun(raw: RawRun): LuunaRun {
-  const meta = raw.metadata ?? {}
-  const kind = String(meta.kind ?? 'run')
-  const bare = raw.id.replace(/^(workflow|scouting|exploration)-/, '')
-  const label =
-    kind === 'workflow'
-      ? `plan ${String(meta.plan_id ?? '').replace(/^plan-ticket-(adopted-)?/, '').slice(0, 8)}`
-      : kind === 'baseline'
-        ? `baseline ${String(meta.repository_id ?? '')}`
-        : kind
+function isInside(path: string, root: string): boolean {
+  if (!root) return false
+  const base = root.endsWith('/') ? root.slice(0, -1) : root
+  return path === base || path.startsWith(`${base}/`)
+}
+
+/** The checkouts that hold a folder. */
+function checkoutsOf(dir: string, s: LuunaSnapshot): LuunaCheckout[] {
+  return s.checkouts.filter(c => isInside(dir, c.path))
+}
+
+/** The active baselines running in the checkout that holds a folder. */
+function baselinesIn(dir: string, s: LuunaSnapshot): LuunaRun[] {
+  const here = checkoutsOf(dir, s)
+  return s.baselines.filter(b =>
+    here.some(c => c.project === b.project && (!b.repository || b.repository === c.repository)),
+  )
+}
+
+function shortOf(id: string): string {
+  return id.replace(/^(workflow|scouting|exploration|baseline)-/, '').slice(0, 8)
+}
+
+function toRun(raw: Record<string, unknown>, now: number): LuunaRun | undefined {
+  const id = str(raw.id)
+  if (!id) return undefined
+  const meta = (raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {}) as Record<string, unknown>
+  const kind = str(meta.kind) || 'run'
+  const state = str(raw.state) || 'unknown'
+  const updatedAt = str(raw.updated_at) || str(raw.created_at)
+  let group: LuunaGroup = GROUP[state] ?? 'done'
+  if ((state === 'failed' || state === 'interrupted') && now - Date.parse(updatedAt || '0') > NEEDS_YOU_FOR_MS)
+    group = 'done'
+  // A scouting or exploration session that completed is done, not waiting.
+  if (kind !== 'workflow' && state === 'reviewed') group = 'done'
+  const ticket = str(meta.ticket_id)
+  const title =
+    titles[ticket] ??
+    (kind === 'baseline'
+      ? `baseline ${str(meta.repository_id)}`
+      : kind === 'workflow'
+        ? `plan ${shortOf(str(meta.plan_id).replace(/^plan-ticket-(adopted-)?/, ''))}`
+        : kind)
   return {
-    id: raw.id,
-    short: bare.slice(0, 8),
-    project: raw.project_id,
+    id,
+    short: shortOf(id),
+    project: str(raw.project_id),
     kind,
-    state: raw.state,
-    label,
-    updatedAt: raw.updated_at ?? raw.created_at ?? '',
+    state,
+    group,
+    title,
+    pr: prs[id]?.url ?? '',
+    repository: str(meta.repository_id),
+    updatedAt,
   }
 }
 
-async function refresh($: Engine): Promise<LuunaSnapshot> {
+// ------------------------------------------------------------------ reading --
+
+async function readMap($: Engine, dir: string, previous: LuunaSnapshot): Promise<LuunaCheckout[]> {
+  const projects = list(json((await lu($, ['projects', '--json'], dir)).out))
+  const shown = await Promise.all(
+    projects.map(async p => {
+      const id = str(p.id)
+      const [project, tickets] = await Promise.all([
+        lu($, ['project', id, '--json'], dir),
+        lu($, ['tickets', 'list', id, '--json'], dir, 20_000),
+      ])
+      for (const t of list(json(tickets.out))) if (str(t.id)) titles[str(t.id)] = str(t.title)
+      const repos = list((json(project.out) as { repositories?: unknown } | undefined)?.repositories)
+      // A project whose read failed keeps the checkouts it had, so the guard holds.
+      if (!project.ok || repos.length === 0) return previous.checkouts.filter(c => c.project === id)
+      return repos.map(r => ({ project: id, repository: str(r.repository_id), path: str(r.local_path) }))
+    }),
+  )
+  return shown.flat().filter(c => c.path)
+}
+
+async function readPrs($: Engine, dir: string, runs: LuunaRun[], now: number): Promise<void> {
+  const wanted = runs
+    .filter(r => r.kind === 'workflow' && (r.state === 'reviewed' || r.state === 'completed'))
+    .filter(r => !prs[r.id]?.url && now - (prs[r.id]?.at ?? 0) > 60_000)
+    .slice(0, 4)
+  await Promise.all(
+    wanted.map(async r => {
+      const record = json((await lu($, ['publication', r.id, '--json'], dir)).out) as
+        | { repositories?: Record<string, { pull_request?: { url?: unknown } }> }
+        | undefined
+      const url = Object.values(record?.repositories ?? {})
+        .map(repo => str(repo?.pull_request?.url))
+        .find(Boolean)
+      prs[r.id] = { url: url ?? '', at: now }
+      if (url) r.pr = url
+    }),
+  )
+}
+
+async function readAll($: Engine, dir: string): Promise<LuunaSnapshot> {
   const previous = await read($, snapshot)
-  const health = await lu($, ['health'], 10_000)
-  if (!health.ok && /not found|ENOENT|No such file/i.test(health.out)) {
-    const next = { ...EMPTY, health: '`lu` is not installed', readAt: new Date().toISOString() }
-    await update($, snapshot, () => next)
-    return next
+  const now = Date.now()
+  const health = await lu($, ['health', '--json'], dir, 8_000)
+  if (health.missing) {
+    return { ...EMPTY, isInstalled: false, problem: '`lu` is not installed or not on PATH', readAt: now }
   }
-  const isHealthy = health.ok && /runtime ok/.test(health.out)
-  const build = (health.out.match(/build (sha256:[0-9a-f]{8})/) ?? [])[1] ?? ''
-
-  let checkouts = previous.checkouts
-  if (isHealthy && (Date.now() - lastMapAt > MAP_MS || Object.keys(checkouts).length === 0)) {
-    const listed = parse<{ id: string }[]>((await lu($, ['projects', '--json'])).out) ?? []
-    const map: Record<string, string[]> = {}
-    for (const project of listed) {
-      const shown = parse<{ repositories?: { local_path: string }[] }>(
-        (await lu($, ['project', project.id, '--json'])).out,
-      )
-      map[project.id] = (shown?.repositories ?? []).map(r => r.local_path)
+  const h = json(health.out) as { status?: unknown; build_identity?: unknown } | undefined
+  if (!health.ok || h?.status !== 'ok') {
+    // Keep what was known, above all the active baselines: a hiccup must not lift the guard.
+    return {
+      ...previous,
+      isInstalled: true,
+      isHealthy: false,
+      problem: (health.out.split('\n')[0] ?? '').slice(0, 160) || 'the runtime did not answer',
+      readAt: now,
     }
-    checkouts = map
-    lastMapAt = Date.now()
   }
-  const projects = Object.entries(checkouts)
-    .filter(([, roots]) => roots.some(root => isInside(cwd, root)))
-    .map(([id]) => id)
-
-  let active: LuunaRun[] = []
-  let recent: LuunaRun[] = []
-  let baselinesHere: string[] = []
-  if (isHealthy) {
-    const raw = parse<RawRun[]>((await lu($, ['run', 'list', '--json'])).out) ?? []
-    const runs = raw.map(toRun)
-    active = runs.filter(run => ACTIVE.has(run.state))
-    recent = runs.filter(run => !ACTIVE.has(run.state)).slice(0, 8)
-    baselinesHere = active
-      .filter(run => run.kind === 'baseline' && projects.includes(run.project))
-      .map(run => run.short)
+  let checkouts = previous.checkouts
+  if (now - mapReadAt > MAP_MS || checkouts.length === 0) {
+    checkouts = await readMap($, dir, previous)
+    mapReadAt = now
   }
-
-  const next: LuunaSnapshot = {
-    isInstalled: true,
-    health: health.out.split('\n')[0]?.trim() || 'no answer',
-    isHealthy,
-    build,
-    projects,
-    checkouts,
-    active,
-    recent,
-    baselinesHere,
-    readAt: new Date().toISOString(),
+  const runList = await lu($, ['run', 'list', '--json'], dir)
+  const parsed = json(runList.out)
+  if (!Array.isArray(parsed)) {
+    return { ...previous, checkouts, isHealthy: true, build: str(h.build_identity), problem: 'run list unreadable', readAt: now }
   }
-  await update($, snapshot, () => next)
-
-  const status = !isHealthy
-    ? 'luuna: runtime down'
-    : `luuna ${build.slice(7, 13)} · ${active.length} active${baselinesHere.length ? ' · baseline here' : ''}`
-  if (status !== lastStatus) {
-    $.ui.status(status)
-    lastStatus = status
-  }
-  return next
+  const runs = list(parsed)
+    .map(r => toRun(r, now))
+    .filter((r): r is LuunaRun => r !== undefined)
+    .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
+  await readPrs($, dir, runs, now)
+  const baselines = runs.filter(r => r.kind === 'baseline' && r.group === 'running')
+  return { isInstalled: true, isHealthy: true, problem: '', build: str(h.build_identity), checkouts, runs, baselines, readAt: now }
 }
 
-function describe(s: LuunaSnapshot): string {
-  if (!s.isInstalled) return 'Luuna: `lu` is not installed on this machine.'
-  if (!s.isHealthy) return `Luuna runtime is not answering (${s.health}). Start it with \`just lu-start\`.`
-  const lines = [
-    `Luuna runtime: ok, build ${s.build}.`,
-    s.projects.length
-      ? `This folder is the registered Luuna project ${s.projects.join(', ')}.`
-      : 'This folder is not a registered Luuna project.',
-    `Active runs (${s.active.length}): ${s.active.map(r => `${r.short} ${r.kind} ${r.state} [${r.project}]`).join('; ') || 'none'}.`,
-  ]
-  if (s.baselinesHere.length)
+/** One read at a time; failures back off. */
+function refresh($: Engine, dir: string, force = false): Promise<LuunaSnapshot> {
+  if (inflight) return inflight
+  if (!force && Date.now() < skipUntil) return read($, snapshot)
+  inflight = (async () => {
+    try {
+      const next = await readAll($, dir)
+      failures = next.isHealthy || !next.isInstalled ? 0 : failures + 1
+      skipUntil = failures ? Date.now() + Math.min(MAX_BACKOFF_MS, POLL_MS * 2 ** failures) : 0
+      await update($, snapshot, () => next)
+      return next
+    } finally {
+      inflight = undefined
+    }
+  })()
+  return inflight
+}
+
+/** Whether any session this load serves sits in a registered checkout. */
+function anySessionInProject(s: LuunaSnapshot): boolean {
+  for (const dir of sessionDirs) if (checkoutsOf(dir, s).length) return true
+  return false
+}
+
+function startPolling($: Engine, dir: string): void {
+  timer?.cancel()
+  let tick = 0
+  timer = $.clock.every(POLL_MS, () => {
+    tick += 1
+    read($, snapshot)
+      .then(s => {
+        // Outside Luuna projects, only look again now and then, in case one is registered.
+        if (anySessionInProject(s) || tick % (MAP_MS / POLL_MS) === 0) return refresh($, dir)
+        return undefined
+      })
+      .catch(() => undefined)
+  })
+}
+
+// ------------------------------------------------------------------ text --
+
+const GROUP_ORDER: LuunaGroup[] = ['needs-you', 'running', 'queued', 'done']
+const GROUP_LABEL: Record<LuunaGroup, string> = {
+  'needs-you': 'Needs you',
+  running: 'Running',
+  queued: 'Queued (approved, waiting for a writer slot)',
+  done: 'Recently finished',
+}
+const NEXT_STEP: Record<string, string> = {
+  plan_ready: 'read the plan, then lu approve-policy or lu plan approve --hands-off',
+  testing_blocked: 'the repository needs a testing setup first',
+  paused: 'resume or cancel it',
+  reviewed: 'publish it (lu publish) or reconcile a failed publication',
+  failed: 'read lu run audit, then repair or re-plan',
+  interrupted: 'read lu run audit, then repair or re-plan',
+}
+
+function grouped(s: LuunaSnapshot): Record<LuunaGroup, LuunaRun[]> {
+  const out: Record<LuunaGroup, LuunaRun[]> = { 'needs-you': [], running: [], queued: [], done: [] }
+  for (const r of s.runs) {
+    // A reviewed workflow that already opened its pull request waits on nobody.
+    const group = r.group === 'needs-you' && r.state === 'reviewed' && r.pr ? 'done' : r.group
+    out[group].push(r)
+  }
+  out.done = out.done.slice(0, DONE_KEPT)
+  return out
+}
+
+function describe(s: LuunaSnapshot, dir: string): string {
+  if (!s.isInstalled) return 'Luuna: `lu` is not installed or not on PATH, so the runtime cannot be read.'
+  if (!s.isHealthy && !s.readAt) return 'Luuna: the runtime has not been read yet.'
+  const here = checkoutsOf(dir, s)
+  const lines: string[] = []
+  lines.push(
+    s.isHealthy
+      ? `Luuna runtime: ok, build ${s.build.slice(0, 15)}.`
+      : `Luuna runtime: not answering (${s.problem}). Start it (for example \`lu health\` starts it through the launcher) and check \`lu doctor\`.`,
+  )
+  lines.push(
+    here.length
+      ? `This folder is the registered Luuna project ${[...new Set(here.map(c => c.project))].join(', ')}.`
+      : 'This folder is not in a registered Luuna checkout.',
+  )
+  const b = baselinesIn(dir, s)
+  if (b.length)
     lines.push(
-      `A baseline (${s.baselinesHere.join(', ')}) is running in this checkout: do not edit, commit, switch branches or rebuild here until it settles, or it fails as "checkout changed during the baseline".`,
+      `A baseline (${b.map(r => r.short).join(', ')}) is running in this checkout: do not edit, commit, switch branches, stash or restart the runtime until it settles, or it fails as "checkout changed during the baseline".`,
     )
+  const g = grouped(s)
+  for (const key of GROUP_ORDER) {
+    const runs = g[key]
+    if (!runs.length) continue
+    lines.push(`${GROUP_LABEL[key]} (${runs.length}):`)
+    for (const r of runs)
+      lines.push(
+        `- ${r.short} ${r.kind} ${r.state} [${r.project}] ${r.title}${r.pr ? ` — ${r.pr}` : ''}${key === 'needs-you' && NEXT_STEP[r.state] ? ` → ${NEXT_STEP[r.state]}` : ''}`,
+      )
+  }
+  if (!s.isHealthy && s.readAt) lines.push('(Runs above are from the last successful read.)')
   return lines.join('\n')
 }
 
-/** The checkouts of the projects this session's folder belongs to. */
-function checkoutsHere(s: LuunaSnapshot): string[] {
-  return s.projects.flatMap(project => s.checkouts[project] ?? [])
+function statusLine(s: LuunaSnapshot, dir: string): string | undefined {
+  if (!checkoutsOf(dir, s).length) return undefined
+  if (!s.isInstalled) return undefined
+  if (!s.isHealthy) return `luuna: runtime not answering`
+  const g = grouped(s)
+  const parts = [`luuna ${s.build.replace(/^sha256:/, '').slice(0, 8)}`, `${g.running.length} running`]
+  if (g.queued.length) parts.push(`${g.queued.length} queued`)
+  if (g['needs-you'].length) parts.push(`${g['needs-you'].length} need you`)
+  if (baselinesIn(dir, s).length) parts.push('baseline here')
+  return parts.join(' · ')
 }
 
-/** Whether an absolute path lies in (or contains) one of this session's checkouts. */
-function touchesCheckout(path: string, s: LuunaSnapshot): boolean {
-  return checkoutsHere(s).some(root => isInside(path, root) || isInside(root, path))
+// ------------------------------------------------------------------ guard --
+
+const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
+/** Commands that change tracked files, HEAD or the runtime the baseline runs under. */
+const MUTATING =
+  /^(git\s+(add|commit|checkout|switch|reset|stash|rebase|merge|pull|cherry-pick|restore|clean|rm|mv|apply|am|revert|tag|worktree\s+(add|remove|move)|branch\s+-[dDfmM])\b|lu\s+(tickets|memory|prompts)\s+sync\b|sed\s+(-[a-zA-Z]*i|--in-place)|perl\s+-[a-zA-Z]*i|rm\b|mv\b|cp\b|npm\s+(install|i|ci|update|uninstall)\b|cargo\s+(update|add|remove|fmt(?!.*--check))\b|just\s+lu-(restart|stop|build)\b|python3?\s+\S*launch\.py\s+(build|restart|stop)\b|lu\s+shutdown\b)/
+
+/** Quoted text never counts as a command (a ticket description that says "git reset"). */
+function stripQuotes(command: string): string {
+  return command.replace(/'[^']*'/g, "''").replace(/"(?:\\.|[^"\\])*"/g, '""')
+}
+
+function resolve(dir: string, target: string): string {
+  if (target.startsWith('/')) return target
+  if (target === '~' || target.startsWith('~/')) return ''
+  const parts = dir.split('/').filter(Boolean)
+  for (const piece of target.split('/')) {
+    if (piece === '..') parts.pop()
+    else if (piece && piece !== '.') parts.push(piece)
+  }
+  return `/${parts.join('/')}`
 }
 
 /**
- * Whether a shell command clearly works in another folder: it starts with
- * `cd <absolute path>` or uses `git -C <absolute path>` outside the checkouts.
+ * The first segment of a shell command that would change a checkout where a
+ * baseline runs, following `cd`/`pushd` and `git -C` along the chain; undefined
+ * when none does. A segment whose folder cannot be told counts as here.
  */
-function worksElsewhere(command: string, s: LuunaSnapshot): boolean {
-  const target =
-    command.match(/^\s*cd\s+("?)(\/[^"\s;&|]+)\1/)?.[2] ??
-    command.match(/\bgit\s+-C\s+("?)(\/[^"\s;&|]+)\1/)?.[2]
-  return target !== undefined && !touchesCheckout(target, s)
+function blockingSegment(command: string, cwd: string, isGuarded: (dir: string) => boolean): string | undefined {
+  let dir = cwd
+  for (const raw of stripQuotes(command).split(/&&|\|\||;|\||\n|\(|\)/)) {
+    const segment = raw.trim().replace(/^(sudo|env\s+\S+=\S+|command)\s+/, '')
+    if (!segment) continue
+    const cd = segment.match(/^(cd|pushd)\s+(\S+)/)
+    if (cd) {
+      dir = resolve(dir, cd[2] ?? '') || dir
+      continue
+    }
+    if (/^cd\s*$/.test(segment)) {
+      dir = ''
+      continue
+    }
+    const gitC = segment.match(/^git\s+-C\s+(\S+)\s+(.*)$/)
+    const where = gitC ? resolve(dir, gitC[1] ?? '') : dir
+    const what = gitC ? `git ${gitC[2] ?? ''}` : segment
+    const writesFile = /(^|[^0-9&<>])>>?\s*(?!&|\/dev\/null)(\S+)/.exec(what)
+    if (writesFile) {
+      const target = resolve(where, writesFile[2] ?? '')
+      if (!target || isGuarded(target)) return segment
+    }
+    if (MUTATING.test(what) && (!where || isGuarded(where))) return segment
+  }
+  return undefined
 }
 
-const STATUS_TOOL = 'mcp__luuna__status'
-const EDITS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
-const MUTATING_GIT = /\bgit\s+(checkout|switch|commit|reset|stash|rebase|merge|pull|cherry-pick)\b|\b(launch\.py build|lu-restart|lu-build)\b/
+/** Paths a background job owns: Claude Code worktrees inside the checkout are not the checkout. */
+function isWorktree(path: string, s: LuunaSnapshot): boolean {
+  return s.checkouts.some(c => isInside(path, `${c.path}/.claude/worktrees`))
+}
+
+// ------------------------------------------------------------------ hooks --
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    cwd = await $.session.cwd()
+    const started = await next(e)
+    const dir = await $.session.cwd()
+    sessionDirs.add(dir)
     await $.command.register({
       name: 'luuna',
-      description: 'Open the Luuna runtime pane (runs, health, baselines); /luuna refresh re-reads it',
+      description: 'Open the Luuna runtime pane; /luuna status prints what is running and what needs you',
     })
     await $.tool.register({
       name: 'status',
       description:
-        'Read the Luuna runtime: health and build, which registered Luuna project this folder is, active runs (scouting, baselines, hands-off workflows) and recent finished ones, and whether a baseline is running in this checkout. Call it before driving tickets through the runtime or editing a Luuna checkout.',
+        'Read the Luuna runtime (lu): health and build, which registered Luuna project this folder is, what needs a person (plans to approve, failed or stopped runs), what is running or queued, recent pull requests, and whether a baseline is running in this checkout. Call it before driving tickets through the runtime, before editing a Luuna checkout, and to report progress.',
       inputSchema: { type: 'object', properties: {} },
       isDeferred: false,
     })
-    const first = await refresh($)
-    if (first.isHealthy && first.projects.length) void $.ui.open({ id: PANE, title: 'Luuna' })
-    $.clock.every(POLL_MS, () => {
-      void refresh($)
-    })
-    return next(e)
-  })
+    try {
+      startPolling($, dir)
+    } catch {
+      // No timer: the pane, the tool and the guard still read on demand.
+    }
+    // In the background: a slow or missing runtime must never hold up the session.
+    refresh($, dir, true)
+      .then(s => (s.isHealthy && checkoutsOf(dir, s).length ? $.ui.open({ id: PANE, title: 'Luuna' }) : undefined))
+      .catch(() => undefined)
+    return started
+  }).catch(($, e, next) => next(e))
 
   on('command.run', { command: 'luuna' }, async ($, e) => {
-    const s = await refresh($)
+    const dir = await $.session.cwd()
+    sessionDirs.add(dir)
+    const s = await refresh($, dir, true)
+    const arg = e.args.trim()
+    if (arg === 'status' || arg === 'refresh') return { text: describe(s, dir) }
     await $.ui.open({ id: PANE, title: 'Luuna' })
-    return { text: e.args.trim() === 'refresh' ? describe(s) : 'Luuna pane opened.' }
-  })
+    return { text: 'Luuna pane opened. /luuna status prints the same as text.' }
+  }).catch(() => ({ text: 'luuna: could not read the runtime; try `lu health`.' }))
 
-  on('tool.run', { tool: STATUS_TOOL }, async $ => {
-    const s = await refresh($)
-    return { result: describe(s) }
-  })
+  on('tool.run', { tool: 'mcp__luuna__status' }, async $ => {
+    const dir = await $.session.cwd()
+    sessionDirs.add(dir)
+    const s = await refresh($, dir, true)
+    return { result: describe(s, dir) }
+  }).catch(() => ({ result: 'luuna: could not read the runtime; run `lu health` and `lu doctor` to see why.' }))
 
-  // Learned the hard way (luuna-3cad): a baseline running in the checkout fails
-  // if anything there changes. Refuse edits and branch/commit moves until it settles.
+  // A baseline that runs in the checkout fails if anything there changes
+  // (Luuna ticket luuna-3cad). Refuse what would change it until it settles.
   on('tool.call', async ($, e, next) => {
-    const s = await read($, snapshot)
-    if (s.baselinesHere.length) {
-      const file = String(
-        (e as { file_path?: string; notebook_path?: string }).file_path ??
-          (e as { notebook_path?: string }).notebook_path ??
-          '',
-      )
-      if (EDITS.has(e.tool) && (!file.startsWith('/') || touchesCheckout(file, s)))
+    const dir = await $.session.cwd()
+    let s = await read($, snapshot)
+    const isGuardedTool = EDIT_TOOLS.has(e.tool) || e.tool === 'Bash'
+    if (isGuardedTool && Date.now() - s.readAt > GUARD_FRESH_MS && (s.readAt === 0 || checkoutsOf(dir, s).length || s.baselines.length))
+      s = await refresh($, dir, true)
+    if (!s.baselines.length) return next(e)
+    const isGuarded = (path: string) => !isWorktree(path, s) && baselinesIn(path, s).length > 0
+    if (EDIT_TOOLS.has(e.tool)) {
+      const input = e as { file_path?: unknown; notebook_path?: unknown }
+      const file = str(input.file_path) || str(input.notebook_path)
+      const target = file ? resolve(dir, file) : dir
+      if (isGuarded(target)) {
+        const b = baselinesIn(target, s)[0]
         return {
-          deny: `luuna: baseline ${s.baselinesHere.join(', ')} is running in this checkout; an edit now fails it ("checkout changed during the baseline"). Wait for it (lu run show ${s.baselinesHere[0]}).`,
+          deny: `luuna: baseline ${b?.short} is running in this checkout; an edit now fails it ("checkout changed during the baseline"). Wait for it: lu run show ${b?.short}.`,
         }
-      const command = String((e as { command?: string }).command ?? '')
-      if (e.tool === 'Bash' && MUTATING_GIT.test(command) && !worksElsewhere(command, s))
+      }
+    }
+    if (e.tool === 'Bash') {
+      const command = str((e as { command?: unknown }).command)
+      const blocked = blockingSegment(command, dir, isGuarded)
+      if (blocked) {
+        const b = s.baselines[0]
         return {
-          deny: `luuna: baseline ${s.baselinesHere.join(', ')} is running in this checkout; git moves and rebuilds now fail it. Wait for it (lu run show ${s.baselinesHere[0]}).`,
+          deny: `luuna: a baseline (${b?.short}) is running in this checkout; \`${blocked.slice(0, 60)}\` would change it and fail the baseline. Wait for it: lu run show ${b?.short}.`,
         }
+      }
     }
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  on('prompt.compose', async ($, e, next) => {
-    const composed = await next(e)
-    const s = await read($, snapshot)
-    if (!s.isInstalled || !s.projects.length) return composed
-    return {
-      sections: [
-        ...composed.sections,
-        { id: 'luuna:runtime', text: describe(s), scope: 'session' as const },
-      ],
-    }
+  on('ui.render', { component: 'StatusLine' }, async ($, e, next) => {
+    const beneath = await next(e)
+    const line = statusLine(await read($, snapshot), await $.session.cwd())
+    if (!line || e.props.maxRows < 1) return beneath
+    const { Box, Text } = $.ui.resolve(e)
+    return (
+      <Box flexDirection="column">
+        {beneath}
+        <Text dimColor>{line}</Text>
+      </Box>
+    )
   }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
     const s = await read($, snapshot)
+    const dir = await $.session.cwd()
     const width = Math.max(30, e.props.bodyColumns ?? e.viewport?.columns ?? 60)
-    const room = Math.max(4, (e.viewport?.rows ?? 30) - 10)
-    const row = (r: LuunaRun) =>
-      `${r.short} ${r.state.padEnd(12)} ${r.kind === 'workflow' ? r.label : r.kind} · ${r.project}`.slice(0, width)
-
+    const here = checkoutsOf(dir, s)
+    const g = grouped(s)
+    const cut = (text: string) => (text.length > width ? `${text.slice(0, width - 1)}…` : text)
+    const row = (r: LuunaRun) => cut(`${r.short} ${r.state.padEnd(11)} ${r.title} · ${r.project}`)
+    const baselines = baselinesIn(dir, s)
     return (
       <Box flexDirection="column">
         <Text bold color={s.isHealthy ? 'green' : 'red'}>
-          {s.isHealthy ? `runtime ok · ${s.build.slice(0, 15)}` : `runtime: ${s.health}`}
+          {!s.isInstalled
+            ? '`lu` is not installed'
+            : s.isHealthy
+              ? `runtime ok · ${s.build.slice(0, 15)}`
+              : `runtime not answering · ${cut(s.problem)}`}
         </Text>
         <Text dimColor>
-          {s.projects.length ? `project ${s.projects.join(', ')}` : 'folder is not a Luuna project'}
+          {here.length ? `project ${[...new Set(here.map(c => c.project))].join(', ')}` : 'this folder is not a Luuna project'}
         </Text>
-        {s.baselinesHere.length > 0 && (
-          <Text color="yellow">baseline {s.baselinesHere.join(', ')} running here: hands off the checkout</Text>
+        {baselines.length > 0 && (
+          <Text color="yellow">{cut(`baseline ${baselines.map(b => b.short).join(', ')} running here: hands off the checkout`)}</Text>
         )}
-        <Text bold>{`Active (${s.active.length})`}</Text>
-        {s.active.length === 0 && <Text dimColor>nothing running</Text>}
-        {s.active.slice(0, room).map(r => (
-          <Text>{row(r)}</Text>
+        {GROUP_ORDER.map(key => (
+          <Box key={key} flexDirection="column">
+            <Text bold color={key === 'needs-you' && g[key].length ? 'yellow' : undefined}>
+              {`${GROUP_LABEL[key]} (${g[key].length})`}
+            </Text>
+            {g[key].slice(0, key === 'done' ? DONE_KEPT : 12).map(r => (
+              <Box key={r.id} flexDirection="column">
+                <Text dimColor={key === 'done' || key === 'queued'} color={r.state === 'failed' ? 'red' : undefined}>
+                  {row(r)}
+                </Text>
+                {r.pr ? <Text color="cyan">{cut(`  ${r.pr}`)}</Text> : null}
+              </Box>
+            ))}
+          </Box>
         ))}
-        <Text bold>Recent</Text>
-        {s.recent.slice(0, Math.max(2, room - s.active.length)).map(r => (
-          <Text dimColor={r.state !== 'failed'} color={r.state === 'failed' ? 'red' : undefined}>
-            {row(r)}
-          </Text>
-        ))}
-        <Text dimColor>{s.readAt ? `read ${s.readAt.slice(11, 19)} · /luuna refresh` : ''}</Text>
+        <Text dimColor>
+          {s.readAt ? `read ${new Date(s.readAt).toTimeString().slice(0, 8)} · /luuna status` : 'reading…'}
+        </Text>
       </Box>
     )
+  }).catch(($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text dimColor>luuna: the pane could not be drawn; /luuna status prints the same.</Text>
   })
 }
