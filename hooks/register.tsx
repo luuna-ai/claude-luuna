@@ -307,9 +307,12 @@ function grouped(s: LuunaSnapshot): Record<LuunaGroup, LuunaRun[]> {
     let group = r.group
     // A reviewed workflow that already opened its pull request waits on nobody.
     if (group === 'needs-you' && r.state === 'reviewed' && r.pr) group = 'done'
-    if (r.ticket && r.kind === 'workflow') {
-      if (newest.has(r.ticket) && (group === 'needs-you' || group === 'queued')) group = 'done'
-      newest.add(r.ticket)
+    // A ticket's scoutings and workflows supersede each other; a baseline is
+    // superseded by a later baseline of the same repository.
+    const key = r.kind === 'baseline' ? `baseline:${r.project}:${r.repository}` : r.ticket ? `ticket:${r.ticket}` : ''
+    if (key) {
+      if (newest.has(key) && (group === 'needs-you' || group === 'queued')) group = 'done'
+      newest.add(key)
     }
     out[group].push(r)
   }

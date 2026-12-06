@@ -251,3 +251,14 @@ test('/luuna today puts the day on one screen', async ($, on) => {
   expect(String(out.text)).toContain('Waiting on you (1)')
   expect(String(out.text)).toContain('Fix the status line')
 })
+
+test('a failed baseline or scouting replaced by a later one does not ask for you', async ($, on) => {
+  const later = { ...BASELINE, id: 'b2', state: 'completed', updated_at: new Date().toISOString() }
+  const failedEarlier = { ...BASELINE, id: 'b1', state: 'failed', updated_at: new Date(Date.now() - 3_600_000).toISOString() }
+  const laterScout = { id: 'scouting-s2', project_id: 'app', state: 'completed', updated_at: new Date().toISOString(), metadata: { kind: 'scouting', ticket_id: 'ticket-1' } }
+  const failedScout = { ...laterScout, id: 'scouting-s1', state: 'failed', updated_at: new Date(Date.now() - 3_600_000).toISOString() }
+  engine(on, { health: 'ok', runs: [later, laterScout, failedEarlier, failedScout] })
+  await start($)
+
+  expect(await status($)).not.toContain('Needs you')
+})
