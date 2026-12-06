@@ -1,0 +1,10 @@
+{
+  "name": "luuna",
+  "version": "0.1.0",
+  "description": "Drive the Luuna runtime from Claude Code: live runs pane, status line, baseline guard, runtime context for the model, and the Luuna workflow skill",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "brodynelly"
+  },
+  "license": "MIT"
+}

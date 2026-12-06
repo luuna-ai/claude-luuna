@@ -1,0 +1,5 @@
+{
+  "name": "claude-luuna",
+  "owner": { "name": "luuna-ai" },
+  "plugins": [{ "name": "luuna", "source": "./" }]
+}
